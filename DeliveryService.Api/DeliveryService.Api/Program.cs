@@ -1,9 +1,12 @@
 
-using DeliveryService.Domain;
+using DeliveryService.Api.Data;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddSingleton<DeliveryManager>();
+builder.Services.AddDbContext<DeliveryDbContext>(options =>
+    options.UseSqlite(
+        builder.Configuration.GetConnectionString("DefaultConnection")));
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
@@ -13,16 +16,22 @@ var app = builder.Build();
 app.UseSwagger();
 app.UseSwaggerUI();
 
-// GET Ч список доставок
-app.MapGet("/deliveries", (DeliveryManager manager) =>
+// GET Ч список доставок ≥з посилками
+app.MapGet("/deliveries", async (DeliveryDbContext db) =>
 {
-    return Results.Ok(manager.GetAll());
+    var deliveries = await db.Deliveries
+        .Include(d => d.Parcels)
+        .ToListAsync();
+
+    return Results.Ok(deliveries);
 });
 
 // GET Ч доставка за ID
-app.MapGet("/deliveries/{id:guid}", (Guid id, DeliveryManager manager) =>
+app.MapGet("/deliveries/{id:guid}", async (Guid id, DeliveryDbContext db) =>
 {
-    var delivery = manager.GetById(id);
+    var delivery = await db.Deliveries
+        .Include(d => d.Parcels)
+        .FirstOrDefaultAsync(d => d.Id == id);
 
     return delivery == null
         ? Results.NotFound()
@@ -30,28 +39,39 @@ app.MapGet("/deliveries/{id:guid}", (Guid id, DeliveryManager manager) =>
 });
 
 // POST Ч створенн€ доставки
-app.MapPost("/deliveries", (CreateDeliveryRequest request,
-    DeliveryManager manager) =>
+app.MapPost("/deliveries", async (
+    CreateDeliveryRequest request,
+    DeliveryDbContext db) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Recipient) ||
-        string.IsNullOrWhiteSpace(request.Address))
+    if (request.CustomerId == Guid.Empty ||
+        request.Parcels == null ||
+        request.Parcels.Count == 0 ||
+        request.Parcels.Any(p => p.Weight <= 0))
     {
         return Results.BadRequest();
     }
 
-    var delivery = manager.Create(
-        request.Recipient,
-        request.Address);
+    var delivery = new DeliveryRow
+    {
+        CustomerId = request.CustomerId,
+        Status = "Created",
+        Parcels = request.Parcels.Select(p => new ParcelRow
+        {
+            Weight = p.Weight
+        }).ToList()
+    };
 
-    return Results.Created(
-        $"/deliveries/{delivery.Id}", delivery);
+    db.Deliveries.Add(delivery);
+    await db.SaveChangesAsync();
+
+    return Results.Created($"/deliveries/{delivery.Id}", delivery);
 });
 
 // POST Ч завершенн€ доставки
 app.MapPost("/deliveries/{id:guid}/complete",
-    (Guid id, DeliveryManager manager) =>
+    async (Guid id, DeliveryDbContext db) =>
     {
-        var delivery = manager.GetById(id);
+        var delivery = await db.Deliveries.FindAsync(id);
 
         if (delivery == null)
             return Results.NotFound();
@@ -59,7 +79,8 @@ app.MapPost("/deliveries/{id:guid}/complete",
         if (delivery.Status == "Completed")
             return Results.Conflict();
 
-        manager.Complete(id);
+        delivery.Status = "Completed";
+        await db.SaveChangesAsync();
 
         return Results.Ok(delivery);
     });
@@ -67,5 +88,7 @@ app.MapPost("/deliveries/{id:guid}/complete",
 app.Run();
 
 public record CreateDeliveryRequest(
-    string Recipient,
-    string Address);
+    Guid CustomerId,
+    List<CreateParcelRequest> Parcels);
+
+public record CreateParcelRequest(decimal Weight);
